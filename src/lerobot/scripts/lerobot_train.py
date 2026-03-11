@@ -66,6 +66,7 @@ def update_policy(
     lr_scheduler=None,
     lock=None,
     rabc_weights_provider=None,
+    advantage_weights_provider=None,
 ) -> tuple[MetricsTracker, dict]:
     """
     Performs a single training step to update the policy's weights.
@@ -83,6 +84,7 @@ def update_policy(
         lr_scheduler: An optional learning rate scheduler.
         lock: An optional lock for thread-safe optimizer updates.
         rabc_weights_provider: Optional RABCWeights instance for sample weighting.
+        advantage_weights_provider: Optional AdvantageWeights instance for sample weighting.
 
     Returns:
         A tuple containing:
@@ -92,27 +94,44 @@ def update_policy(
     start_time = time.perf_counter()
     policy.train()
 
-    # Get RA-BC weights if enabled
-    rabc_batch_weights = None
-    rabc_batch_stats = None
+    # Get sample weights if enabled
+    sample_weights = None
+    sample_weight_stats = None
+    sample_weight_prefix = None
     if rabc_weights_provider is not None:
-        rabc_batch_weights, rabc_batch_stats = rabc_weights_provider.compute_batch_weights(batch)
+        sample_weights, sample_weight_stats = rabc_weights_provider.compute_batch_weights(batch)
+        sample_weight_prefix = "rabc"
+    elif advantage_weights_provider is not None:
+        sample_weights, sample_weight_stats = advantage_weights_provider.compute_batch_weights(batch)
+        sample_weight_prefix = "adv"
 
     # Let accelerator handle mixed precision
     with accelerator.autocast():
-        # Use per-sample loss when RA-BC is enabled for proper weighting
-        if rabc_batch_weights is not None:
+        # Use per-sample loss when weighting is enabled for proper weighting
+        if sample_weights is not None:
             # Get per-sample losses
             per_sample_loss, output_dict = policy.forward(batch, reduction="none")
 
-            # Apply RA-BC weights: L_RA-BC = Σ(w_i * l_i) / (Σw_i + ε)
-            # rabc_batch_weights is already normalized to sum to batch_size
+            # Apply weighted loss: L = Σ(w_i * l_i) / (Σw_i + ε)
+            # sample_weights are normalized to sum to batch_size
             epsilon = 1e-6
-            loss = (per_sample_loss * rabc_batch_weights).sum() / (rabc_batch_weights.sum() + epsilon)
-            # Log raw mean weight (before normalization) - this is the meaningful metric
-            output_dict["rabc_mean_weight"] = rabc_batch_stats["raw_mean_weight"]
-            output_dict["rabc_num_zero_weight"] = rabc_batch_stats["num_zero_weight"]
-            output_dict["rabc_num_full_weight"] = rabc_batch_stats["num_full_weight"]
+            loss = (per_sample_loss * sample_weights).sum() / (sample_weights.sum() + epsilon)
+
+            # Log raw mean weight (before normalization) - this is the meaningful metric.
+            if sample_weight_stats is not None and sample_weight_prefix is not None:
+                output_dict[f"{sample_weight_prefix}_mean_weight"] = sample_weight_stats["raw_mean_weight"]
+                if "num_zero_weight" in sample_weight_stats:
+                    output_dict[f"{sample_weight_prefix}_num_zero_weight"] = sample_weight_stats[
+                        "num_zero_weight"
+                    ]
+                if "num_full_weight" in sample_weight_stats:
+                    output_dict[f"{sample_weight_prefix}_num_full_weight"] = sample_weight_stats[
+                        "num_full_weight"
+                    ]
+                if "num_missing_advantage" in sample_weight_stats:
+                    output_dict["adv_num_missing_advantage"] = sample_weight_stats[
+                        "num_missing_advantage"
+                    ]
         else:
             loss, output_dict = policy.forward(batch)
 
@@ -168,6 +187,12 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
         accelerator: Optional Accelerator instance. If None, one will be created automatically.
     """
     cfg.validate()
+
+    # Torchcodec can trigger std::bad_alloc on some large AV1 datasets.
+    # Prefer pyav unless the user explicitly overrides after this point.
+    if getattr(cfg.dataset, "video_backend", None) == "torchcodec":
+        logging.warning("dataset.video_backend='torchcodec' detected; falling back to 'pyav' for stability")
+        cfg.dataset.video_backend = "pyav"
 
     # Create Accelerator if not provided
     # It will automatically detect if running in distributed mode or single-process mode
@@ -317,6 +342,20 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
             device=device,
         )
 
+    advantage_weights = None
+    if cfg.use_advantage_weighting:
+        from lerobot.utils.advantage_weights import AdvantageWeights
+
+        logging.info(f"Loading advantage weights from {cfg.advantage_path}")
+        advantage_weights = AdvantageWeights(
+            advantage_path=cfg.advantage_path,
+            scale=getattr(cfg, "advantage_scale", 1.0),
+            epsilon=getattr(cfg, "advantage_epsilon", 1e-6),
+            fallback_weight=getattr(cfg, "advantage_fallback_weight", 1.0),
+            max_weight=getattr(cfg, "advantage_max_weight", 100.0),
+            device=device,
+        )
+
     step = 0  # number of policy updates (forward + backward + optim)
 
     if cfg.resume:
@@ -423,6 +462,7 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
             accelerator=accelerator,
             lr_scheduler=lr_scheduler,
             rabc_weights_provider=rabc_weights,
+            advantage_weights_provider=advantage_weights,
         )
 
         # Note: eval and checkpoint happens *after* the `step`th training update has completed, so we
@@ -449,6 +489,16 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
                             "rabc_delta_mean": rabc_stats["delta_mean"],
                             "rabc_delta_std": rabc_stats["delta_std"],
                             "rabc_num_frames": rabc_stats["num_frames"],
+                        }
+                    )
+                if advantage_weights is not None:
+                    adv_stats = advantage_weights.get_stats()
+                    wandb_log_dict.update(
+                        {
+                            "adv_num_frames": adv_stats["num_frames"],
+                            "adv_mean": adv_stats["adv_mean"],
+                            "adv_std": adv_stats["adv_std"],
+                            "adv_scale": adv_stats["scale"],
                         }
                     )
                 wandb_logger.log_dict(wandb_log_dict, step)

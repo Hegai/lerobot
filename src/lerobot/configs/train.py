@@ -77,6 +77,18 @@ class TrainPipelineConfig(HubMixin):
     rabc_epsilon: float = 1e-6  # Small constant for numerical stability
     rabc_head_mode: str | None = "sparse"  # For dual-head models: "sparse" or "dense"
 
+    # Advantage-weighted BC parameters
+    use_advantage_weighting: bool = False
+    advantage_path: str | None = None  # Path to interpolated advantage files (csv/parquet, file or dir)
+    advantage_scale: float = 1.0  # Exponential scale for standardized advantages
+    advantage_epsilon: float = 1e-6
+    advantage_fallback_weight: float = 1.0
+    advantage_max_weight: float = 100.0
+
+    # Advantage token flag
+    advantage_token: bool = False  # If true, pass advantage token to model
+    advantage_token_weight: float = 1.0  # Weight for advantage token (I_t)
+
     # Rename map for the observation to override the image and state keys
     rename_map: dict[str, str] = field(default_factory=dict)
     checkpoint_path: Path | None = field(init=False, default=None)
@@ -150,6 +162,15 @@ class TrainPipelineConfig(HubMixin):
                 self.rabc_progress_path = str(Path(self.dataset.root) / "sarm_progress.parquet")
             else:
                 self.rabc_progress_path = f"hf://datasets/{repo_id}/sarm_progress.parquet"
+
+        if self.use_rabc and self.use_advantage_weighting:
+            raise ValueError("`use_rabc` and `use_advantage_weighting` are mutually exclusive.")
+
+        if self.use_advantage_weighting and not self.advantage_path:
+            raise ValueError(
+                "`advantage_path` is required when `use_advantage_weighting=true`. "
+                "Point it to the interpolated advantages directory or file."
+            )
 
     @classmethod
     def __get_path_fields__(cls) -> list[str]:

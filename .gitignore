@@ -166,6 +166,17 @@ wandb/
 # Data folders
 data/
 outputs/
+advantages_dentist_tools/
+advantages_dentist_tools_20260310/
+advantages_output/
+value_dataset/
+value_dataset_combined/
+value_dataset_dentist_tools/
+value_dataset_eval/
+value_dataset_merged/
+checkpoints/
+demo_data/
+models/
 
 # Translations
 *.mo
